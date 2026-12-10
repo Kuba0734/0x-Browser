@@ -1,7 +1,7 @@
 import { join } from 'node:path'
 import {
+  BrowserWindow,
   WebContentsView,
-  type BrowserWindow,
   type BrowserWindowConstructorOptions,
   type Event,
   type ContextMenuParams,
@@ -44,6 +44,8 @@ type Options = {
 
 const DEFAULT_CHROME_HEIGHT = 84
 
+const SIGN_IN_SIZE = { width: 500, height: 680 }
+
 const originOf = (url: string) => (isWebUrl(url) ? new URL(url).origin : '')
 
 const backgroundFor = (url: string) => (isInternalUrl(url) ? '#0a0a0b' : '#ffffff')
@@ -58,7 +60,7 @@ const webPreferences = () => ({
   plugins: true
 })
 
-function watchNavigation(contents: WebContents): void {
+function watchNavigation(contents: WebContents, onSignIn?: (url: string) => void): void {
   // Web pages may never navigate into internal ox:// pages.
   const guard = (event: Event, url: string) => {
     if (isInternalUrl(url) && !isInternalUrl(contents.getURL())) event.preventDefault()
@@ -71,6 +73,7 @@ function watchNavigation(contents: WebContents): void {
     if (event.isMainFrame && entersGoogleSignIn(contents.getURL(), event.url)) {
       event.preventDefault()
       const { url } = event
+      if (onSignIn) return onSignIn(url)
       setImmediate(() =>
         contents.loadURL(url, { userAgent: userAgentFor(url) }).catch(() => undefined)
       )
@@ -439,6 +442,41 @@ export class TabManager {
     view.webContents.close()
   }
 
+  // A page sending its tab to Google sign-in gets a popup instead. When Google sends the user back
+  // to the site, the tab loads that address and the popup closes.
+  private openSignInWindow(tab: Tab, url: string): void {
+    if (this.win.isDestroyed()) return
+    const popup = new BrowserWindow({
+      ...SIGN_IN_SIZE,
+      parent: this.win,
+      autoHideMenuBar: true,
+      backgroundColor: '#ffffff',
+      webPreferences: webPreferences()
+    })
+    popup.removeMenu()
+    const contents = popup.webContents
+    contents.setWindowOpenHandler(({ url }) => {
+      if (isWebUrl(url)) tab.owner.create(url)
+      return { action: 'deny' }
+    })
+    watchNavigation(contents)
+    const finish = (event: Event & { url: string; isMainFrame: boolean }) => {
+      if (!event.isMainFrame || !isWebUrl(event.url) || entersGoogleSignIn('', event.url)) return
+      event.preventDefault()
+      const owner = tab.owner
+      if (owner.has(tab.id)) {
+        tab.sleeping = false
+        owner.load(tab, event.url)
+        owner.activate(tab.id)
+      }
+      popup.close()
+    }
+    contents.on('will-navigate', finish)
+    contents.on('will-redirect', finish)
+    applyUserAgent(contents, url)
+    contents.loadURL(url, { userAgent: userAgentFor(url) }).catch(() => undefined)
+  }
+
   private load(tab: Tab, url: string): void {
     const view = tab.view ?? this.createView(tab)
     tab.url = url
@@ -458,12 +496,15 @@ export class TabManager {
     }
     // Sign-in flows ("Sign in with Google" etc.) need window.opener, so window.open with window
     // features gets a sandboxed popup window and new tabs adopt the opened WebContents.
+    // Google sign-in only completes reliably in a popup, so it always gets one, even when opened as a tab.
     contents.setWindowOpenHandler((details) => {
       if (!isWebUrl(details.url)) return openTab(details)
-      if (details.disposition === 'new-window')
+      const signIn = entersGoogleSignIn('', details.url)
+      if (details.disposition === 'new-window' || signIn)
         return {
           action: 'allow',
           overrideBrowserWindowOptions: {
+            ...(details.disposition === 'new-window' ? {} : SIGN_IN_SIZE),
             autoHideMenuBar: true,
             backgroundColor: '#ffffff',
             webPreferences: webPreferences()
@@ -492,7 +533,7 @@ export class TabManager {
       if (entersGoogleSignIn('', url))
         popup.webContents.loadURL(url, { userAgent: userAgentFor(url) }).catch(() => undefined)
     })
-    watchNavigation(contents)
+    watchNavigation(contents, (url) => tab.owner.openSignInWindow(tab, url))
     const navigation = () => ({
       tabId: contents.id,
       frameId: 0,
