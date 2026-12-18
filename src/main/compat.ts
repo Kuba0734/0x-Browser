@@ -41,9 +41,24 @@ function leaveSignIn(contents: WebContents, session: Session): void {
   if (signInTabs.delete(contents) && !signInTabs.size) session.webRequest.onBeforeSendHeaders(null)
 }
 
+// Changing the user agent while a page loads makes Chromium reload the current entry and cancel the
+// navigation, so Google's redirect back to the site after "Continue" looped to the consent page.
+const pendingUserAgent = new WeakSet<WebContents>()
+
+function setUserAgent(contents: WebContents, url: string): void {
+  if (contents.getUserAgent() === userAgentFor(url)) return
+  if (!contents.isLoading()) return contents.setUserAgent(userAgentFor(url))
+  if (pendingUserAgent.has(contents)) return
+  pendingUserAgent.add(contents)
+  contents.once('did-stop-loading', () => {
+    pendingUserAgent.delete(contents)
+    if (!contents.isDestroyed()) setUserAgent(contents, contents.getURL())
+  })
+}
+
 export function applyUserAgent(contents: WebContents, url: string): void {
   const { session } = contents
-  contents.setUserAgent(userAgentFor(url))
+  setUserAgent(contents, url)
   if (!url.startsWith(GOOGLE_SIGN_IN)) return leaveSignIn(contents, session)
   if (signInTabs.has(contents)) return
   if (!signInTabs.size)
