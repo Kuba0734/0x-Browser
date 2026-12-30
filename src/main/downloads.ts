@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
-import { app, shell, type DownloadItem, type Session } from 'electron'
+import { app, shell, type DownloadItem, type Session, type WebContents } from 'electron'
 import type { DownloadState } from '../shared/types'
 import { broadcast } from './ipc'
 import { log } from './logger'
@@ -14,6 +14,7 @@ const EMIT_INTERVAL = 250
 
 const items = new Map<string, DownloadItem>()
 let list: DownloadState[] = []
+const saveAsRequests = new Set<string>()
 
 export function loadDownloads(): void {
   list = readJson<DownloadState[]>(FILE, []).map((entry) =>
@@ -39,13 +40,23 @@ function uniquePath(dir: string, filename: string): string {
   return candidate
 }
 
+const saveAsKey = (contents: WebContents, url: string) => `${contents.id} ${url}`
+
+export function saveAs(contents: WebContents, url: string): void {
+  saveAsRequests.add(saveAsKey(contents, url))
+  contents.downloadURL(url)
+}
+
 export function initDownloads(session: Session): void {
-  session.on('will-download', (_event, item) => {
+  session.on('will-download', (_event, item, contents) => {
     const settings = getSettings()
-    if (!settings.askDownloadLocation)
-      item.setSavePath(
-        uniquePath(settings.downloadDir || app.getPath('downloads'), item.getFilename())
-      )
+    const dir = settings.downloadDir || app.getPath('downloads')
+    const requested =
+      !!contents && saveAsRequests.delete(saveAsKey(contents, item.getURLChain()[0]))
+    // Without a save path Electron shows its save dialog.
+    if (requested || settings.askDownloadLocation)
+      item.setSaveDialogOptions({ title: 'Save as', defaultPath: join(dir, item.getFilename()) })
+    else item.setSavePath(uniquePath(dir, item.getFilename()))
     const state: DownloadState = {
       id: randomUUID(),
       filename: item.getFilename(),
@@ -62,10 +73,14 @@ export function initDownloads(session: Session): void {
     let lastSample = Date.now()
     let lastEmit = 0
 
-    item.on('updated', (_updateEvent, itemState) => {
-      const now = Date.now()
+    const syncPath = () => {
       const path = item.getSavePath()
       if (path) Object.assign(state, { path, filename: basename(path) })
+    }
+
+    item.on('updated', (_updateEvent, itemState) => {
+      const now = Date.now()
+      syncPath()
       state.receivedBytes = item.getReceivedBytes()
       state.totalBytes = item.getTotalBytes()
       state.state =
@@ -82,10 +97,12 @@ export function initDownloads(session: Session): void {
     })
 
     item.once('done', (_doneEvent, doneState) => {
+      syncPath()
       state.state = doneState
       state.receivedBytes = item.getReceivedBytes()
       state.speed = 0
       items.delete(state.id)
+      if (doneState === 'cancelled' && !state.path) list = list.filter((entry) => entry !== state)
       if (doneState === 'interrupted') log('error', 'downloads', 'Download failed')
       persist()
       emit()

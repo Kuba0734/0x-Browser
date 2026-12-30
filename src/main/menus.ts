@@ -11,6 +11,7 @@ import {
 import { SEARCH_ENGINES } from '../shared/settings'
 import type { ExtensionInfo } from '../shared/types'
 import { getBookmark, removeBookmark } from './bookmarks'
+import { saveAs } from './downloads'
 import { listExtensions, openExtensionPopup, setExtensionPinned } from './extensions'
 import type { TabManager } from './tabs'
 import { appActions } from './app-actions'
@@ -190,6 +191,7 @@ export function popupPageMenu(
     items.push(
       { label: 'Open link in new tab', click: () => tabs.create(link) },
       { label: 'Open link in new window', click: () => appActions.newWindow(link) },
+      { label: 'Save link as…', click: () => saveAs(contents, link) },
       { label: 'Copy link address', click: () => clipboard.writeText(link) }
     )
     separate()
@@ -199,9 +201,18 @@ export function popupPageMenu(
     const src = params.srcURL
     if (isWebUrl(src)) items.push({ label: 'Open image in new tab', click: () => tabs.create(src) })
     items.push(
-      { label: 'Save image as…', click: () => contents.downloadURL(src) },
+      { label: 'Save image as…', click: () => saveAs(contents, src) },
       { label: 'Copy image', click: () => contents.copyImageAt(params.x, params.y) },
       { label: 'Copy image address', click: () => clipboard.writeText(src) }
+    )
+    separate()
+  }
+
+  if ((params.mediaType === 'video' || params.mediaType === 'audio') && isWebUrl(params.srcURL)) {
+    const { mediaType, srcURL } = params
+    items.push(
+      { label: `Save ${mediaType} as…`, click: () => saveAs(contents, srcURL) },
+      { label: `Copy ${mediaType} address`, click: () => clipboard.writeText(srcURL) }
     )
     separate()
   }
